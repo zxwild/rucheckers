@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <meta name="theme-color" content="#D6C9B2" />
+    <title>Russian Draughts</title>
+    <link data-trunk rel="icon" href="assets/icons/rucheckers.png" />
+    <link data-trunk rel="rust" data-bin="rucheckers" data-wasm-opt="z" />
+    <link data-trunk rel="rust" data-bin="ai_worker" data-type="worker" data-target-name="ai_worker" data-no-hash data-wasm-opt="z" />
+    <link data-trunk rel="copy-file" href="assets/web/ai_worker_loader.js" />
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #D6C9B2;
+            color: #3A2D22;
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            touch-action: none;
+            -webkit-user-select: none;
+            user-select: none;
+        }
+        #rucheckers_canvas {
+            position: fixed;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+        #loading {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 14px;
+            background: #D6C9B2;
+            color: #3A2D22;
+            font-size: 16px;
+            white-space: pre-wrap;
+            text-align: center;
+            padding: 24px;
+            z-index: 10;
+        }
+        .spinner {
+            width: 28px;
+            height: 28px;
+            border: 3px solid #C4B49B;
+            border-top-color: #5E3F26;
+            border-radius: 50%;
+            animation: spin 0.9s linear infinite;
+        }
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body>
+    <canvas id="rucheckers_canvas"></canvas>
+    <div id="loading">
+        <div class="spinner" aria-hidden="true"></div>
+        <div>Loading…</div>
+    </div>
+    <noscript>
+        <div id="loading">JavaScript and WebAssembly are required to play.</div>
+    </noscript>
+</body>
+</html>

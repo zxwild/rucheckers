@@ -14,7 +14,7 @@ use crate::moves::{generate_moves, legal_moves, Move};
 use crate::rng::Rng;
 use crate::rules::GameState;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 /// Score of a win in the current node; a win in `n` plies is scored as `WIN - n`.
 pub const WIN: i32 = 30_000;

@@ -2601,9 +2601,14 @@ name = "rucheckers"
 version = "1.0.0"
 dependencies = [
  "eframe",
+ "js-sys",
  "rfd",
  "rodio",
  "sys-locale",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
  "winit",
  "winresource",
 ]

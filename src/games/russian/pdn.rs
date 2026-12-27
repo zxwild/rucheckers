@@ -15,7 +15,7 @@ use crate::rules::Outcome;
 use crate::tree::{GameTree, Node, NodeId, TreeError};
 use std::fmt;
 use std::ops::ControlFlow;
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// Value of the `GameType` tag for Russian draughts.
 pub const GAME_TYPE: &str = "25,W,8,8,A0,0";

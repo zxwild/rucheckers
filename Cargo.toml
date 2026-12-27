@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2021"
 rust-version = "1.85"
 resolver = "3"
+default-run = "rucheckers"
 description = "Russian draughts and Ugolki against the computer"
 publish = false
 
@@ -15,10 +16,20 @@ path = "src/lib.rs"
 name = "rucheckers"
 path = "src/main.rs"
 
+# Dedicated Web Worker for background AI search in the browser (empty stub on desktop).
+[[bin]]
+name = "ai_worker"
+path = "src/bin/ai_worker.rs"
+
 [dependencies]
-# Window, input and vector drawing (OpenGL through glow). The built-in fonts cover Latin and
-# Cyrillic.
-eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+# Window, input and vector drawing (OpenGL / WebGL through glow). The built-in fonts cover
+# Latin and Cyrillic.
+eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+# Monotonic and wall-clock time that works both on desktop and in the browser (wasm32).
+web-time = "=1.1.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["wayland", "x11"] }
 # The windowing library eframe runs on. It is listed explicitly for its default feature
 # set: on Wayland under GNOME the application draws the title bar and window frame itself.
 winit = "=0.30.13"
@@ -32,6 +43,42 @@ rfd = { version = "=0.15.4", default-features = false, features = ["xdg-portal",
 # in environment variables; Windows and macOS have to be asked.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 sys-locale = "=0.3.2"
+
+# Browser bindings for the WebAssembly build (WebGL canvas, Web Audio, localStorage,
+# file picker/download and Web Worker for background AI search).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "=0.3.107"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+web-sys = { version = "=0.3.107", features = [
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioContext",
+    "AudioContextState",
+    "AudioDestinationNode",
+    "AudioNode",
+    "Blob",
+    "BlobPropertyBag",
+    "Crypto",
+    "DedicatedWorkerGlobalScope",
+    "Document",
+    "Element",
+    "ErrorEvent",
+    "Event",
+    "File",
+    "FileList",
+    "HtmlAnchorElement",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "MessageEvent",
+    "Navigator",
+    "Storage",
+    "Url",
+    "Window",
+    "Worker",
+    "console",
+] }
 
 # Compiles the icon and the manifest into the Windows executable (build.rs). Cargo builds
 # it on every system, because a build script runs on the building machine, which may be

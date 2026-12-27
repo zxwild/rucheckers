@@ -5,9 +5,10 @@ mod panel;
 
 use super::audio::Audio;
 use super::board;
-use super::files::{with_extension, FileAction, FileJob, FileJobState};
+use super::files::{FileAction, FileJob, FileJobState};
 use super::fonts;
 use super::theme;
+#[cfg(not(target_arch = "wasm32"))]
 use super::window;
 use eframe::egui::{
     self, pos2, Align2, Color32, Context, CornerRadius, Id, Key, Margin, Order, Painter, Pos2, RichText,
@@ -25,7 +26,9 @@ use rucheckers::games::{outcome_reason, outcome_title};
 use rucheckers::games::{squares_of, Color, GameKind, Kind, Move, Piece, Position, Square};
 use rucheckers::i18n::{level_label, pdn_error_text, tr, Lang, Text};
 use rucheckers::rng::entropy_seed;
-use rucheckers::settings::{Settings, WindowGeometry};
+use rucheckers::settings::Settings;
+#[cfg(not(target_arch = "wasm32"))]
+use rucheckers::settings::WindowGeometry;
 use rucheckers::sound::Sound;
 use rucheckers::ui::fx::{ease, Discharge};
 use rucheckers::ui::geometry::BoardLayout;
@@ -153,6 +156,7 @@ enum Action {
 /// The application.
 pub struct CheckersApp {
     settings: Settings,
+    #[cfg(not(target_arch = "wasm32"))]
     settings_path: Option<PathBuf>,
     session: Session,
     /// The game has started (the computer does not move until the first dialog is confirmed).
@@ -186,21 +190,26 @@ pub struct CheckersApp {
     /// The meshes of a wooden board, kept between frames.
     board_art: board::BoardArt,
     /// Watches the size and place of the window.
+    #[cfg(not(target_arch = "wasm32"))]
     window: window::Tracker,
 }
 
 impl CheckersApp {
     /// Creates the application. `initial_file` is a game given on the command line.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::needless_pass_by_value))]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         settings: Settings,
         settings_path: Option<PathBuf>,
         initial_file: Option<PathBuf>,
     ) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (&settings_path, &initial_file);
         theme::apply(&cc.egui_ctx);
         fonts::install(&cc.egui_ctx, settings.lang);
         let mut app = Self {
             settings,
+            #[cfg(not(target_arch = "wasm32"))]
             settings_path,
             session: Session::from_position(
                 Position::initial_with_home(settings.game, settings.ugolki_home_side),
@@ -234,18 +243,18 @@ impl CheckersApp {
             scroll_to_current: false,
             sprites: None,
             board_art: board::BoardArt::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             window: window::Tracker::new(settings.window),
         };
         app.session.set_style(settings.computer_style);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = initial_file {
             app.open_file(&path, 0.0);
             if app.started {
                 app.new_game = None;
             }
         }
-        cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-            tr(app.lang(), app.session.game().text_key()).into(),
-        ));
+        set_window_title(&cc.egui_ctx, tr(app.lang(), app.session.game().text_key()));
         app
     }
 
@@ -257,28 +266,43 @@ impl CheckersApp {
         tr(self.settings.lang, key)
     }
 
-    /// Writes the settings to disk after every change, so that nothing is lost however
-    /// the program ends. A failure does not get in the way of the game, but the player
-    /// is told about it once: otherwise the settings would silently be gone at the
-    /// next start.
+    /// Writes the settings to disk (or `localStorage` in the browser) after every change,
+    /// so that nothing is lost however the program ends. A failure does not get in the way
+    /// of the game, but the player is told about it once: otherwise the settings would
+    /// silently be gone at the next start.
     fn save_settings(&mut self) {
-        let Some(path) = &self.settings_path else { return };
-        match self.settings.save(path) {
-            Ok(()) => self.save_failure_reported = false,
-            Err(error) if !self.save_failure_reported => {
-                self.save_failure_reported = true;
-                self.message = Some(format!(
-                    "{}:\n{}\n\n{}",
-                    self.text(Text::SettingsNotSaved),
-                    path.display(),
-                    error
-                ));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(path) = &self.settings_path else { return };
+            match self.settings.save(path) {
+                Ok(()) => self.save_failure_reported = false,
+                Err(error) if !self.save_failure_reported => {
+                    self.save_failure_reported = true;
+                    self.message = Some(format!(
+                        "{}:\n{}\n\n{}",
+                        self.text(Text::SettingsNotSaved),
+                        path.display(),
+                        error
+                    ));
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            match super::web::save_settings(&self.settings) {
+                Ok(()) => self.save_failure_reported = false,
+                Err(_) if !self.save_failure_reported => {
+                    // Private browsing or blocked storage: do not nag the user on every click.
+                    self.save_failure_reported = true;
+                }
+                Err(_) => {}
+            }
         }
     }
 
     /// Saves the size and place of the window when they differ from the saved ones.
+    #[cfg(not(target_arch = "wasm32"))]
     fn keep_window(&mut self, window: WindowGeometry) {
         if window != self.settings.window {
             self.settings.window = window;
@@ -438,9 +462,7 @@ impl CheckersApp {
             draft.human,
             draft.level,
         );
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-            tr(self.lang(), draft.game.text_key()).into(),
-        ));
+        set_window_title(ctx, tr(self.lang(), draft.game.text_key()));
         self.started = true;
         self.process_events(now);
     }
@@ -551,9 +573,7 @@ impl CheckersApp {
                     self.settings.lang = lang;
                     self.save_settings();
                     fonts::install(ctx, lang);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-                        tr(lang, self.session.game().text_key()).to_string(),
-                    ));
+                    set_window_title(ctx, tr(lang, self.session.game().text_key()));
                 }
             }
             Action::SetBoard(style) => {
@@ -581,61 +601,56 @@ impl CheckersApp {
 
     fn poll_file_job(&mut self, now: f64) {
         let Some(job) = &self.file_job else { return };
-        let path = match job.poll() {
-            FileJobState::Pending => return,
-            FileJobState::Cancelled => {
-                self.file_job = None;
-                return;
-            }
-            FileJobState::Chosen(path) => path,
-        };
-        let Some(job) = self.file_job.take() else { return };
+        let state = job.poll();
+        if matches!(state, FileJobState::Pending) {
+            return;
+        }
+        self.file_job = None;
         let lang = self.lang();
-        match job.action {
-            FileAction::Open => self.open_file(&path, now),
-            FileAction::Save(text) => {
-                let path = with_extension(path);
-                if let Err(error) = std::fs::write(&path, text) {
-                    self.message = Some(format!(
-                        "{}:\n{}\n\n{}",
-                        tr(lang, Text::WriteFailed),
-                        path.display(),
-                        error
-                    ));
-                }
+        match state {
+            FileJobState::Pending | FileJobState::Cancelled | FileJobState::Saved => {}
+            FileJobState::Opened { label, bytes } => self.load_pdn_bytes(&label, &bytes, now),
+            FileJobState::OpenFailed { label, error } => {
+                self.message = Some(format!("{}:\n{label}\n\n{error}", tr(lang, Text::ReadFailed)));
+            }
+            FileJobState::SaveFailed { label, error } => {
+                self.message = Some(format!("{}:\n{label}\n\n{error}", tr(lang, Text::WriteFailed)));
             }
         }
     }
 
-    /// Loads a game from a PDN file. An unreadable or damaged file does not change the
-    /// current game: a message with the reason is shown.
+    /// Loads a game from a PDN file on disk. An unreadable or damaged file does not change
+    /// the current game: a message with the reason is shown.
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_file(&mut self, path: &std::path::Path, now: f64) {
         let lang = self.lang();
+        let label = path.display().to_string();
         match std::fs::read(path) {
             Err(error) => {
-                self.message = Some(format!(
-                    "{}:\n{}\n\n{}",
-                    tr(lang, Text::ReadFailed),
-                    path.display(),
-                    error
-                ));
+                self.message = Some(format!("{}:\n{label}\n\n{error}", tr(lang, Text::ReadFailed)));
             }
-            Ok(bytes) => match pdn::from_bytes(&bytes) {
-                Err(error) => {
-                    self.message = Some(format!("{}\n\n{}", path.display(), pdn_error_text(lang, &error)));
+            Ok(bytes) => self.load_pdn_bytes(&label, &bytes, now),
+        }
+    }
+
+    /// Parses and loads a game from raw PDN bytes.
+    fn load_pdn_bytes(&mut self, label: &str, bytes: &[u8], now: f64) {
+        let lang = self.lang();
+        match pdn::from_bytes(bytes) {
+            Err(error) => {
+                self.message = Some(format!("{label}\n\n{}", pdn_error_text(lang, &error)));
+            }
+            Ok(game) => {
+                let human = game.human_color();
+                self.settings.game = game.tree.root().position().game;
+                if self.settings.game == GameKind::Ugolki {
+                    self.settings.ugolki_home_side = game.tree.root().position().home_side;
                 }
-                Ok(game) => {
-                    let human = game.human_color();
-                    self.settings.game = game.tree.root().position().game;
-                    if self.settings.game == GameKind::Ugolki {
-                        self.settings.ugolki_home_side = game.tree.root().position().home_side;
-                    }
-                    self.save_settings();
-                    self.session.load(game.tree, human);
-                    self.started = true;
-                    self.process_events(now);
-                }
-            },
+                self.save_settings();
+                self.session.load(game.tree, human);
+                self.started = true;
+                self.process_events(now);
+            }
         }
     }
 
@@ -1400,6 +1415,17 @@ fn step_sound(mv: &Move, step: usize) -> Sound {
     }
 }
 
+/// Updates the desktop window title or the browser tab title.
+fn set_window_title(ctx: &Context, title: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.to_string()));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ctx;
+        super::web::set_document_title(title);
+    }
+}
+
 impl eframe::App for CheckersApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
@@ -1408,9 +1434,7 @@ impl eframe::App for CheckersApp {
 
         self.poll_file_job(now);
         if self.session.game() != before_game {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-                tr(self.lang(), self.session.game().text_key()).into(),
-            ));
+            set_window_title(ctx, tr(self.lang(), self.session.game().text_key()));
         }
         if self.started {
             self.session.update(now);
@@ -1454,12 +1478,14 @@ impl eframe::App for CheckersApp {
             ctx.request_repaint();
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(window) = self.window.update(ctx, now) {
             self.keep_window(window);
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(window) = self.window.last() {
             self.keep_window(window);
         }
@@ -1470,7 +1496,7 @@ impl eframe::App for CheckersApp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use eframe::egui::{vec2, Rect};

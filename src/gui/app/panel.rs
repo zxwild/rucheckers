@@ -839,7 +839,7 @@ fn paint_progress(painter: &Painter, rect: Rect, done: u32, total: u32) {
     painter.rect_filled(filled, radius, theme::FRAME_LIGHT);
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use rucheckers::settings::Settings;

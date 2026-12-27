@@ -1,0 +1,10 @@
+[build]
+target = "index.html"
+dist = "dist"
+# Relative URLs allow the exact same dist/ bundle to be served from a root domain
+# or a GitHub Pages project subpath (e.g. https://<user>.github.io/<repo>/).
+public_url = "./"
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080

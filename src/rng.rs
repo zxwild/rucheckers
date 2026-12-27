@@ -5,7 +5,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// Pseudo-random number generator.
 #[derive(Clone, Debug)]
@@ -87,7 +87,27 @@ pub fn entropy_seed() -> u64 {
         .map_or(0, |d| d.as_nanos() as u64);
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u64(nanos);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let extra = web_entropy();
+        hasher.write_u64(extra);
+    }
     hasher.finish() ^ nanos.rotate_left(32)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_entropy() -> u64 {
+    if let Some(window) = web_sys::window() {
+        if let Ok(crypto) = window.crypto() {
+            let mut bytes = [0u8; 8];
+            if crypto.get_random_values_with_u8_array(&mut bytes).is_ok() {
+                return u64::from_le_bytes(bytes);
+            }
+        }
+    }
+    let hi = (js_sys::Math::random() * f64::from(u32::MAX)) as u64;
+    let lo = (js_sys::Math::random() * f64::from(u32::MAX)) as u64;
+    (hi << 32) | lo
 }
 
 #[cfg(test)]

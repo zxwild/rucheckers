@@ -337,3 +337,28 @@ jobs:
           path: screenshot-macos-intel.png
           if-no-files-found: ignore
           retention-days: 14
+
+  # WebAssembly check and release bundle built the same way as GitHub Pages.
+  web:
+    name: Web · wasm32
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    env:
+      TRUNK_VERSION: v0.22.3
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust and wasm32 target
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown
+          rustup default stable
+      - name: Lints (wasm32)
+        run: cargo clippy --target wasm32-unknown-unknown --lib --bins -- -D warnings
+      - name: Install Trunk
+        run: |
+          mkdir -p "$HOME/.cargo/bin"
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C "$HOME/.cargo/bin"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Release bundle
+        run: trunk build --release --public-url ./
+

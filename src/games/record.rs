@@ -16,7 +16,7 @@ use super::Outcome;
 use super::{format_move, parse_move};
 use super::{Color, Position};
 use std::ops::ControlFlow;
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// Value of the `GameType` tag for Russian draughts.
 pub const GAME_TYPE: &str = "25,W,8,8,A0,0";

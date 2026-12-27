@@ -99,6 +99,25 @@ impl Move {
         }
     }
 
+    pub(crate) const fn promo_raw(&self) -> u8 {
+        self.promo
+    }
+
+    pub(crate) fn from_wire_parts(from: Square, path: &[Square], captured: u32, promo: u8) -> Option<Self> {
+        if path.is_empty() || path.len() > MAX_STEPS || usize::from(promo) > path.len() {
+            return None;
+        }
+        let mut steps = [Square(0); MAX_STEPS];
+        steps[..path.len()].copy_from_slice(path);
+        Some(Self {
+            from,
+            steps,
+            len: path.len() as u8,
+            captured,
+            promo,
+        })
+    }
+
     /// The piece captured at step `step` (from zero). `None` for a quiet move.
     #[must_use]
     pub fn captured_at(&self, step: usize) -> Option<Square> {

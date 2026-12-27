@@ -13,7 +13,7 @@ use super::State;
 use crate::games::{Color, Move, Position, Style};
 use crate::rng::Rng;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 /// Search settings of one level.
 #[derive(Clone, Copy, Debug)]

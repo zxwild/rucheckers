@@ -107,6 +107,34 @@ impl GameState {
             NativeState::Ugolki(state) => state.outcome(occurrences),
         }
     }
+    pub(crate) const fn russian_counters(self) -> Option<russian::rules::DrawCounters> {
+        match self.native {
+            NativeState::Russian(state) => Some(state.counters),
+            NativeState::Ugolki(_) => None,
+        }
+    }
+    pub(crate) const fn ugolki_ply(self) -> Option<u16> {
+        match self.native {
+            NativeState::Russian(_) => None,
+            NativeState::Ugolki(state) => Some(state.ply),
+        }
+    }
+    pub(crate) fn from_russian_parts(pos: Position, counters: russian::rules::DrawCounters) -> Self {
+        let native = russian::rules::GameState {
+            pos: pos.draughts(),
+            counters,
+        };
+        Self {
+            pos,
+            native: NativeState::Russian(native),
+        }
+    }
+    pub(crate) const fn from_ugolki_parts(pos: Position, ply: u16) -> Self {
+        Self {
+            pos,
+            native: NativeState::Ugolki(ugolki::State { pos, ply }),
+        }
+    }
 }
 
 #[must_use]
