@@ -81,12 +81,14 @@ impl Drop for SearchJob {
 pub const WORKER_MSG_READY: u8 = 0;
 /// Tag byte prefixing a completed search response from the Web Worker.
 pub const WORKER_MSG_RESULT: u8 = 1;
+/// Tag byte sent by the Web Worker bootstrapper if WASM initialization fails.
+pub const WORKER_MSG_ERROR: u8 = 2;
 
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::{
         decode_search_response, encode_search_request, GameState, JobStatus, Move, Position, Style,
-        WORKER_MSG_READY, WORKER_MSG_RESULT,
+        WORKER_MSG_ERROR, WORKER_MSG_READY, WORKER_MSG_RESULT,
     };
     use std::cell::{Cell, RefCell};
     use std::fmt;
@@ -167,6 +169,12 @@ mod web {
                             Some(mv) => SlotOutcome::Done(mv),
                             None => SlotOutcome::Failed,
                         };
+                    }
+                    WORKER_MSG_ERROR => {
+                        let mut state = shared_for_msg.borrow_mut();
+                        state.active_job = None;
+                        state.pending_frame = None;
+                        state.outcome = SlotOutcome::Failed;
                     }
                     _ => {}
                 }

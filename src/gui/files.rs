@@ -2,7 +2,8 @@
 //!
 //! On macOS the dialog must be opened on the main thread and runs the event loop itself.
 //! On other desktop systems it runs in a separate thread so the window keeps repainting.
-//! In the browser it uses `rfd::AsyncFileDialog` inside a local future.
+//! In the browser it uses a hidden `<input type="file">` for opening and a `Blob` anchor
+//! download for saving.
 
 /// Extension of game files.
 pub const EXTENSION: &str = "pdn";
@@ -126,11 +127,20 @@ mod imp {
 mod imp {
     use super::{FileAction, FileJobState, EXTENSION};
     use rucheckers::i18n::Lang;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::JsCast;
     use web_sys::{Blob, BlobPropertyBag, Event, HtmlAnchorElement, HtmlInputElement, Url};
+
+    /// Delay (ms) after the browser window regains focus before treating an unchanged
+    /// `<input type="file">` as cancelled (needed for browsers that do not emit `cancel`).
+    const FOCUS_CANCEL_DELAY_MS: i32 = 500;
+    /// Delay (ms) before revoking a download object URL so asynchronous browser downloads
+    /// (Safari, Firefox) have started reading the `Blob`.
+    const REVOKE_URL_DELAY_MS: i32 = 30_000;
+
+    type TimerCallback = Closure<dyn FnMut()>;
 
     /// An active browser file picker or download job.
     pub struct FileJob {
@@ -138,6 +148,9 @@ mod imp {
         input: Option<HtmlInputElement>,
         _on_change: Option<Closure<dyn FnMut(Event)>>,
         _on_cancel: Option<Closure<dyn FnMut(Event)>>,
+        on_focus: Option<Closure<dyn FnMut(Event)>>,
+        focus_timeout: Rc<Cell<Option<i32>>>,
+        _focus_timer_cb: Rc<RefCell<Option<TimerCallback>>>,
     }
 
     impl FileJob {
@@ -155,23 +168,21 @@ mod imp {
                 Ok(()) => FileJobState::Saved,
                 Err(error) => FileJobState::SaveFailed { label: name, error },
             };
-            Self {
-                state: Rc::new(RefCell::new(outcome)),
-                input: None,
-                _on_change: None,
-                _on_cancel: None,
-            }
+            Self::finished(outcome)
         }
 
         fn open_picker() -> Self {
-            let Some(document) = web_sys::window().and_then(|w| w.document()) else {
-                return Self::cancelled();
+            let Some(window) = web_sys::window() else {
+                return Self::finished(FileJobState::Cancelled);
+            };
+            let Some(document) = window.document() else {
+                return Self::finished(FileJobState::Cancelled);
             };
             let Ok(element) = document.create_element("input") else {
-                return Self::cancelled();
+                return Self::finished(FileJobState::Cancelled);
             };
             let Ok(input) = element.dyn_into::<HtmlInputElement>() else {
-                return Self::cancelled();
+                return Self::finished(FileJobState::Cancelled);
             };
             input.set_type("file");
             input.set_accept(&format!(".{EXTENSION},text/plain"));
@@ -181,10 +192,13 @@ mod imp {
             }
 
             let state = Rc::new(RefCell::new(FileJobState::Pending));
+            let chosen = Rc::new(Cell::new(false));
 
             let state_change = Rc::clone(&state);
+            let chosen_change = Rc::clone(&chosen);
             let input_change = input.clone();
             let on_change = Closure::wrap(Box::new(move |_event: Event| {
+                chosen_change.set(true);
                 let Some(file) = input_change.files().and_then(|files| files.get(0)) else {
                     *state_change.borrow_mut() = FileJobState::Cancelled;
                     return;
@@ -211,8 +225,41 @@ mod imp {
                 *state_cancel.borrow_mut() = FileJobState::Cancelled;
             }) as Box<dyn FnMut(Event)>);
 
+            let focus_timeout = Rc::new(Cell::new(None));
+            let focus_timer_cb: Rc<RefCell<Option<TimerCallback>>> = Rc::new(RefCell::new(None));
+            let state_focus = Rc::clone(&state);
+            let chosen_focus = Rc::clone(&chosen);
+            let timeout_slot = Rc::clone(&focus_timeout);
+            let timer_cb_slot = Rc::clone(&focus_timer_cb);
+            let on_focus = Closure::wrap(Box::new(move |_event: Event| {
+                if chosen_focus.get() || timeout_slot.get().is_some() {
+                    return;
+                }
+                let state_after_delay = Rc::clone(&state_focus);
+                let chosen_after_delay = Rc::clone(&chosen_focus);
+                let timeout_done = Rc::clone(&timeout_slot);
+                let cb = Closure::wrap(Box::new(move || {
+                    timeout_done.set(None);
+                    if !chosen_after_delay.get()
+                        && matches!(*state_after_delay.borrow(), FileJobState::Pending)
+                    {
+                        *state_after_delay.borrow_mut() = FileJobState::Cancelled;
+                    }
+                }) as Box<dyn FnMut()>);
+                if let Some(win) = web_sys::window() {
+                    if let Ok(handle) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                        cb.as_ref().unchecked_ref(),
+                        FOCUS_CANCEL_DELAY_MS,
+                    ) {
+                        timeout_slot.set(Some(handle));
+                    }
+                }
+                *timer_cb_slot.borrow_mut() = Some(cb);
+            }) as Box<dyn FnMut(Event)>);
+
             let _ = input.add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref());
             let _ = input.add_event_listener_with_callback("cancel", on_cancel.as_ref().unchecked_ref());
+            let _ = window.add_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
             input.click();
 
             Self {
@@ -220,15 +267,21 @@ mod imp {
                 input: Some(input),
                 _on_change: Some(on_change),
                 _on_cancel: Some(on_cancel),
+                on_focus: Some(on_focus),
+                focus_timeout,
+                _focus_timer_cb: focus_timer_cb,
             }
         }
 
-        fn cancelled() -> Self {
+        fn finished(outcome: FileJobState) -> Self {
             Self {
-                state: Rc::new(RefCell::new(FileJobState::Cancelled)),
+                state: Rc::new(RefCell::new(outcome)),
                 input: None,
                 _on_change: None,
                 _on_cancel: None,
+                on_focus: None,
+                focus_timeout: Rc::new(Cell::new(None)),
+                _focus_timer_cb: Rc::new(RefCell::new(None)),
             }
         }
 
@@ -243,12 +296,22 @@ mod imp {
             if let Some(input) = self.input.take() {
                 input.remove();
             }
+            if let Some(window) = web_sys::window() {
+                if let Some(on_focus) = self.on_focus.take() {
+                    let _ = window
+                        .remove_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
+                }
+                if let Some(handle) = self.focus_timeout.take() {
+                    window.clear_timeout_with_handle(handle);
+                }
+            }
         }
     }
 
     fn trigger_download(file_name: &str, text: &str) -> Result<(), String> {
-        let document = web_sys::window()
-            .and_then(|w| w.document())
+        let window = web_sys::window().ok_or_else(|| "window unavailable".to_string())?;
+        let document = window
+            .document()
             .ok_or_else(|| "document unavailable".to_string())?;
         let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(text));
         let bag = BlobPropertyBag::new();
@@ -270,7 +333,20 @@ mod imp {
         } else {
             anchor.click();
         }
-        let _ = Url::revoke_object_url(&url);
+        // Revoke asynchronously: in Safari and Firefox `anchor.click()` starts reading the
+        // Blob URL on a later event-loop turn, so immediate revocation breaks the download.
+        let revoke = Closure::once_into_js(move || {
+            let _ = Url::revoke_object_url(&url);
+        });
+        if window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                revoke.unchecked_ref(),
+                REVOKE_URL_DELAY_MS,
+            )
+            .is_err()
+        {
+            // Nothing else can be done if timers are unavailable.
+        }
         Ok(())
     }
 

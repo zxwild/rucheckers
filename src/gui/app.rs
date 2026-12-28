@@ -149,6 +149,7 @@ enum Action {
     ToggleBlockHomeExit,
     Navigate(Nav),
     Continue,
+    CancelInput,
     DismissResult,
     CloseMessage,
 }
@@ -159,6 +160,8 @@ pub struct CheckersApp {
     #[cfg(not(target_arch = "wasm32"))]
     settings_path: Option<PathBuf>,
     session: Session,
+    /// Header tags of the currently loaded PDN file, kept so re-saving preserves metadata.
+    loaded_tags: Option<Vec<(String, String)>>,
     /// The game has started (the computer does not move until the first dialog is confirmed).
     started: bool,
     audio: Audio,
@@ -207,6 +210,8 @@ impl CheckersApp {
         let _ = (&settings_path, &initial_file);
         theme::apply(&cc.egui_ctx);
         fonts::install(&cc.egui_ctx, settings.lang);
+        let audio = Audio::new();
+        audio.set_enabled(settings.sound);
         let mut app = Self {
             settings,
             #[cfg(not(target_arch = "wasm32"))]
@@ -217,8 +222,9 @@ impl CheckersApp {
                 settings.level,
                 entropy_seed(),
             ),
+            loaded_tags: None,
             started: false,
-            audio: Audio::new(),
+            audio,
             anims: VecDeque::new(),
             glide: None,
             dragging: None,
@@ -250,9 +256,6 @@ impl CheckersApp {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = initial_file {
             app.open_file(&path, 0.0);
-            if app.started {
-                app.new_game = None;
-            }
         }
         set_window_title(&cc.egui_ctx, tr(app.lang(), app.session.game().text_key()));
         app
@@ -310,9 +313,17 @@ impl CheckersApp {
         }
     }
 
-    /// Whether a dialog covers the board, the system file dialog included.
+    /// Whether a dialog covers the board, the desktop system file dialog included.
+    ///
+    /// In the browser (`wasm32`) the OS file picker is already tab-modal while open, and
+    /// some browsers neither open it nor emit a `cancel` event when dismissed, so a
+    /// pending `file_job` must never lock out the interface.
     const fn modal_open(&self) -> bool {
-        self.new_game.is_some() || self.message.is_some() || self.file_job.is_some()
+        #[cfg(not(target_arch = "wasm32"))]
+        let file_modal = self.file_job.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let file_modal = false;
+        self.new_game.is_some() || self.message.is_some() || file_modal
     }
 
     fn reset_view(&mut self) {
@@ -323,6 +334,7 @@ impl CheckersApp {
         self.dragging = None;
         self.press = None;
         self.early_press = None;
+        self.human_first_step = None;
         self.sounds.clear();
         self.dismissed_result = None;
         self.scroll_to_current = true;
@@ -455,6 +467,7 @@ impl CheckersApp {
         self.settings.ugolki_home_side = draft.home_side;
         self.settings.human = draft.human;
         self.settings.level = draft.level;
+        self.loaded_tags = None;
         self.new_game = None;
         self.save_settings();
         self.session.start_game(
@@ -465,6 +478,15 @@ impl CheckersApp {
         set_window_title(ctx, tr(self.lang(), draft.game.text_key()));
         self.started = true;
         self.process_events(now);
+    }
+
+    fn pdn_text_for_save(&self) -> String {
+        let lang = self.lang();
+        let tags = self.loaded_tags.clone().unwrap_or_else(|| {
+            let computer = format!("{} ({})", tr(lang, Text::ComputerName), self.session.level());
+            pdn::standard_tags(self.session.human(), tr(lang, Text::HumanName), &computer)
+        });
+        pdn::to_pdn(self.session.tree(), &tags)
     }
 
     fn apply(&mut self, action: Action, ctx: &Context, now: f64) {
@@ -495,16 +517,14 @@ impl CheckersApp {
                 self.started = true;
             }
             Action::Open => {
-                if self.file_job.is_none() {
+                if cfg!(target_arch = "wasm32") || self.file_job.is_none() {
                     self.file_job = Some(FileJob::start(FileAction::Open, self.lang(), ""));
                 }
             }
             Action::Save => {
-                if self.file_job.is_none() {
+                if cfg!(target_arch = "wasm32") || self.file_job.is_none() {
                     let lang = self.lang();
-                    let computer = format!("{} ({})", tr(lang, Text::ComputerName), self.session.level());
-                    let tags = pdn::standard_tags(self.session.human(), tr(lang, Text::HumanName), &computer);
-                    let text = pdn::to_pdn(self.session.tree(), &tags);
+                    let text = self.pdn_text_for_save();
                     let name = format!("game-{}.pdn", pdn::today().replace('.', "-"));
                     self.file_job = Some(FileJob::start(FileAction::Save(text), lang, &name));
                 }
@@ -535,6 +555,7 @@ impl CheckersApp {
             Action::Continue => {
                 self.session.continue_from_here();
             }
+            Action::CancelInput => self.cancel_board_input(),
             Action::DismissResult => self.dismissed_result = Some(self.session.tree().current()),
             Action::CloseMessage => self.message = None,
         }
@@ -545,6 +566,7 @@ impl CheckersApp {
         match action {
             Action::ToggleSound => {
                 self.settings.sound = !self.settings.sound;
+                self.audio.set_enabled(self.settings.sound);
                 self.save_settings();
                 if self.settings.sound {
                     self.audio.play(Sound::Move);
@@ -619,6 +641,28 @@ impl CheckersApp {
         }
     }
 
+    /// Loads a PDN file dropped onto the window or browser tab.
+    fn handle_dropped_files(&mut self, ctx: &Context, now: f64) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        let Some(file) = dropped.first() else {
+            return;
+        };
+        self.message = None;
+        if let Some(bytes) = &file.bytes {
+            let label = if file.name.is_empty() {
+                "game.pdn"
+            } else {
+                file.name.as_str()
+            };
+            self.load_pdn_bytes(label, bytes, now);
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(path) = &file.path {
+                self.open_file(path, now);
+            }
+        }
+    }
+
     /// Loads a game from a PDN file on disk. An unreadable or damaged file does not change
     /// the current game: a message with the reason is shown.
     #[cfg(not(target_arch = "wasm32"))]
@@ -642,12 +686,14 @@ impl CheckersApp {
             }
             Ok(game) => {
                 let human = game.human_color();
+                self.loaded_tags = (!game.tags.is_empty()).then_some(game.tags);
                 self.settings.game = game.tree.root().position().game;
                 if self.settings.game == GameKind::Ugolki {
                     self.settings.ugolki_home_side = game.tree.root().position().home_side;
                 }
                 self.save_settings();
                 self.session.load(game.tree, human);
+                self.new_game = None;
                 self.started = true;
                 self.process_events(now);
             }
@@ -736,6 +782,7 @@ impl CheckersApp {
         // pointer moved on is neither a click nor a drag for it: a click made while the
         // mouse was moving used to select nothing.
         let (events, held) = ctx.input(|i| {
+            let mut touch_cancelled = false;
             let events: Vec<(Pos2, bool)> = i
                 .events
                 .iter()
@@ -746,10 +793,17 @@ impl CheckersApp {
                         pressed,
                         ..
                     } => Some((pos, pressed)),
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Cancel,
+                        ..
+                    } => {
+                        touch_cancelled = true;
+                        None
+                    }
                     _ => None,
                 })
                 .collect();
-            (events, i.pointer.primary_down())
+            (events, i.pointer.primary_down() && !touch_cancelled)
         });
         // Only presses on the board itself count, not on a window or a menu above it.
         let on_board = |pos: Pos2| {
@@ -1266,7 +1320,7 @@ impl CheckersApp {
             .fixed_pos(center)
             .show(ctx, |ui| {
                 frame.show(ui, |ui| {
-                    ui.set_max_width(340.0);
+                    ui.set_max_width((layout.outer_size - 48.0).clamp(160.0, 340.0));
                     ui.vertical_centered(|ui| {
                         ui.heading(outcome_title(lang, &outcome, self.session.human()));
                         ui.add_space(2.0);
@@ -1303,8 +1357,9 @@ impl CheckersApp {
     fn message_dialog(&self, ctx: &Context, actions: &mut Vec<Action>) {
         let Some(text) = &self.message else { return };
         let lang = self.lang();
+        let max_width = (ctx.screen_rect().width() - 56.0).clamp(200.0, 440.0);
         let modal = modal_window("message_dialog").show(ctx, |ui| {
-            ui.set_max_width(440.0);
+            ui.set_max_width(max_width);
             ui.heading(tr(lang, Text::ErrorTitle));
             ui.add_space(4.0);
             ui.label(text.as_str());
@@ -1312,7 +1367,7 @@ impl CheckersApp {
             ui.vertical_centered(|ui| ui.button(tr(lang, Text::Ok)).clicked())
                 .inner
         });
-        if modal.inner || modal.should_close() {
+        if modal.inner || modal.should_close() || ctx.input(|i| i.key_pressed(Key::Enter)) {
             actions.push(Action::CloseMessage);
         }
     }
@@ -1320,60 +1375,71 @@ impl CheckersApp {
     fn new_game_dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let lang = self.lang();
         let Some(draft) = &mut self.new_game else { return };
+        let screen = ctx.screen_rect();
+        let width = (screen.width() - 56.0).clamp(210.0, 330.0);
+        let max_height = (screen.height() - 64.0).max(160.0);
         let mut start = false;
         let modal = modal_window("new_game_dialog").show(ctx, |ui| {
-            ui.set_width(330.0);
-            ui.heading(tr(lang, Text::NewGame));
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr(lang, Text::GameMode));
-                for game in GameKind::ALL {
-                    ui.radio_value(&mut draft.game, game, tr(lang, game.text_key()));
-                }
-            });
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr(lang, Text::YourColor));
-                ui.radio_value(&mut draft.human, Color::White, tr(lang, Text::White));
-                ui.radio_value(&mut draft.human, Color::Black, tr(lang, Text::Black));
-            });
-            if draft.game == GameKind::Ugolki {
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(tr(lang, Text::YourHome));
-                    home_side_radios(ui, lang, &mut draft.home_side);
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(tr(lang, Text::UgolkiHint))
-                        .small()
-                        .color(theme::TEXT_WEAK),
-                );
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(tr(lang, Text::Level));
-                ui.add(egui::Slider::new(&mut draft.level, MIN_LEVEL..=MAX_LEVEL).show_value(false));
-                ui.label(level_label(lang, draft.level));
-            });
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new(tr(lang, Text::Start)).strong()).clicked() {
-                    start = true;
-                }
-                ui.button(tr(lang, Text::Cancel)).clicked()
-            })
-            .inner
+            ui.set_width(width);
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    ui.heading(tr(lang, Text::NewGame));
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr(lang, Text::GameMode));
+                        for game in GameKind::ALL {
+                            ui.radio_value(&mut draft.game, game, tr(lang, game.text_key()));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr(lang, Text::YourColor));
+                        ui.radio_value(&mut draft.human, Color::White, tr(lang, Text::White));
+                        ui.radio_value(&mut draft.human, Color::Black, tr(lang, Text::Black));
+                    });
+                    if draft.game == GameKind::Ugolki {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr(lang, Text::YourHome));
+                            home_side_radios(ui, lang, &mut draft.home_side);
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(tr(lang, Text::UgolkiHint))
+                                .small()
+                                .color(theme::TEXT_WEAK),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(tr(lang, Text::Level));
+                        ui.add(egui::Slider::new(&mut draft.level, MIN_LEVEL..=MAX_LEVEL).show_value(false));
+                        ui.label(level_label(lang, draft.level));
+                    });
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new(tr(lang, Text::Start)).strong()).clicked() {
+                            start = true;
+                        }
+                        ui.button(tr(lang, Text::Cancel)).clicked()
+                    })
+                    .inner
+                })
+                .inner
         });
-        if start || ctx.input(|i| i.key_pressed(Key::Enter)) {
+        // Check cancellation before `Key::Enter`: pressing Enter while the Cancel button
+        // has keyboard focus activates Cancel (`modal.inner == true`) and must not start
+        // a new game instead.
+        if modal.inner || modal.should_close() {
+            actions.push(Action::CancelNewGame);
+        } else if start || ctx.input(|i| i.key_pressed(Key::Enter)) {
             actions.push(Action::StartGame(
                 draft.game,
                 draft.home_side,
                 draft.human,
                 draft.level,
             ));
-        } else if modal.inner || modal.should_close() {
-            actions.push(Action::CancelNewGame);
         }
     }
 }
@@ -1428,11 +1494,17 @@ fn set_window_title(ctx: &Context, title: &str) {
 
 impl eframe::App for CheckersApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_arch = "wasm32")]
+        if (ctx.zoom_factor() - 1.0).abs() > f32::EPSILON {
+            // Keep accidental trackpad pinch gestures from distorting the fixed web canvas.
+            ctx.set_zoom_factor(1.0);
+        }
         let now = ctx.input(|i| i.time);
         let before_game = self.session.game();
         let mut actions: Vec<Action> = Vec::new();
 
         self.poll_file_job(now);
+        self.handle_dropped_files(ctx, now);
         if self.session.game() != before_game {
             set_window_title(ctx, tr(self.lang(), self.session.game().text_key()));
         }
@@ -2083,5 +2155,169 @@ mod tests {
         ));
         app.reset_view();
         assert!(app.promotions.is_empty());
+    }
+
+    #[test]
+    fn touch_cancel_releases_an_active_drag_without_making_a_move() {
+        let (mut app, ctx, c3, c4) = ugolki_app("c3", "c4");
+        board_frame(
+            &mut app,
+            &ctx,
+            1.0,
+            vec![egui::Event::PointerMoved(c3), primary(c3, true)],
+        );
+        board_frame(&mut app, &ctx, 1.3, vec![egui::Event::PointerMoved(c4)]);
+        assert_eq!(app.dragging, Some(square("c3")));
+        // In the browser eframe emits TouchPhase::Cancel without a matching PointerButton
+        // release; the dragged piece must return to its square instead of sticking or moving.
+        board_frame(
+            &mut app,
+            &ctx,
+            1.35,
+            vec![egui::Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(0),
+                phase: egui::TouchPhase::Cancel,
+                pos: c4,
+                force: None,
+            }],
+        );
+        assert_eq!(app.dragging, None);
+        assert!(app.press.is_none());
+        assert_eq!(app.session.tree().len(), 1);
+    }
+
+    #[test]
+    fn dropped_pdn_closes_new_game_dialog_and_preserves_tags_on_save() {
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let settings = Settings {
+            sound: false,
+            ..Settings::default()
+        };
+        let mut app = CheckersApp::new(&cc, settings, None, None);
+        assert!(app.new_game.is_some());
+
+        let pdn_bytes =
+            b"[Event \"Cup Final\"]\n[White \"Ivanov\"]\n[Black \"Petrov\"]\n\n1. c3-d4 f6-g5 *\n";
+        let dropped = egui::DroppedFile {
+            name: "cup.pdn".to_string(),
+            bytes: Some(pdn_bytes.as_slice().into()),
+            ..Default::default()
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                dropped_files: vec![dropped],
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |ctx| app.handle_dropped_files(ctx, 0.5),
+        );
+        assert!(app.started);
+        assert!(app.new_game.is_none());
+        assert_eq!(app.session.tree().len(), 3);
+
+        let saved = app.pdn_text_for_save();
+        assert!(saved.contains("[Event \"Cup Final\"]"), "{saved}");
+        assert!(saved.contains("[White \"Ivanov\"]"), "{saved}");
+        assert!(saved.contains("[Black \"Petrov\"]"), "{saved}");
+
+        // Starting a fresh game against the computer restores standard player/computer tags.
+        app.apply(
+            Action::StartGame(GameKind::RussianDraughts, HomeSide::Left, Color::White, 4),
+            &ctx,
+            1.0,
+        );
+        let fresh_saved = app.pdn_text_for_save();
+        assert!(!fresh_saved.contains("Ivanov"), "{fresh_saved}");
+        assert!(fresh_saved.contains("[WhiteType \"human\"]"), "{fresh_saved}");
+    }
+
+    #[test]
+    fn enter_on_focused_cancel_button_cancels_new_game_and_enter_closes_error_dialog() {
+        let mut app = app("W:Wc3:Bf6", Color::White);
+        let mv = app.session.input().moves()[0];
+        assert!(app.session.play_human(&mv));
+        app.process_events(0.0);
+        assert_eq!(app.session.tree().len(), 2);
+
+        let ctx = Context::default();
+        app.apply(Action::AskNewGame, &ctx, 1.0);
+        assert!(app.new_game.is_some());
+
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0)));
+        let key_event = |key: Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // Two warm-up frames let `egui::Modal` finish its sizing pass and register focusable widgets.
+        for t in [1.0, 1.05] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: screen,
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut actions = Vec::new();
+                    app.dialogs(ctx, &mut actions);
+                },
+            );
+        }
+
+        // Shift+Tab moves keyboard focus to the last widget in the modal (the Cancel button).
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                time: Some(1.1),
+                events: vec![key_event(Key::Tab, shift)],
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                app.dialogs(ctx, &mut actions);
+            },
+        );
+        assert!(ctx.memory(egui::Memory::focused).is_some());
+
+        // Pressing Enter while Cancel is focused must cancel the dialog, not wipe out the game.
+        let mut actions = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                time: Some(1.15),
+                events: vec![key_event(Key::Enter, egui::Modifiers::default())],
+                ..Default::default()
+            },
+            |ctx| app.dialogs(ctx, &mut actions),
+        );
+        assert!(matches!(actions.as_slice(), [Action::CancelNewGame]));
+        for action in actions {
+            app.apply(action, &ctx, 1.15);
+        }
+        assert!(app.new_game.is_none());
+        assert_eq!(app.session.tree().len(), 2, "ongoing game was preserved");
+
+        // Error message dialog closes on Enter.
+        app.message = Some("Test error".to_string());
+        let mut msg_actions = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 640.0))),
+                time: Some(1.2),
+                events: vec![key_event(Key::Enter, egui::Modifiers::default())],
+                ..Default::default()
+            },
+            |ctx| app.dialogs(ctx, &mut msg_actions),
+        );
+        assert!(matches!(msg_actions.as_slice(), [Action::CloseMessage]));
     }
 }

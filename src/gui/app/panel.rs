@@ -62,11 +62,7 @@ impl PanelTab {
 
 impl CheckersApp {
     pub(super) fn side_panel(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        // In a narrow window the panel shrinks to leave room for the board.
         let screen = ctx.screen_rect();
-        let width = (screen.width() - screen.height())
-            .clamp(PANEL_MIN_WIDTH, PANEL_WIDTH)
-            .min(screen.width() * 0.5);
         let frame = egui::Frame::new().fill(theme::PANEL).inner_margin(Margin {
             left: 10,
             right: 10,
@@ -74,20 +70,44 @@ impl CheckersApp {
             bottom: 10,
         });
         let mut scrolled = false;
-        egui::SidePanel::right("moves_panel")
-            .resizable(false)
-            .exact_width(width)
-            .frame(frame)
-            .show(ctx, |ui| {
-                self.tab_bar(ui, actions);
-                ui.add_space(10.0);
-                match self.tab {
-                    PanelTab::Game => scrolled = self.game_tab(ui, actions),
-                    PanelTab::Settings => self.settings_tab(ui, actions),
-                }
-            });
+        if screen.height() > screen.width() {
+            // Portrait viewports (phones and tall narrow windows): place the panel below
+            // the square board so both the board and the controls use the full width.
+            let height = (screen.height() - screen.width()).clamp(210.0, screen.height() * 0.52);
+            egui::TopBottomPanel::bottom("moves_panel_bottom")
+                .resizable(false)
+                .exact_height(height)
+                .frame(frame)
+                .show(ctx, |ui| {
+                    scrolled = self.panel_contents(ui, actions);
+                });
+        } else {
+            // In a narrow landscape window the panel shrinks to leave room for the board.
+            let width = (screen.width() - screen.height())
+                .clamp(PANEL_MIN_WIDTH, PANEL_WIDTH)
+                .min(screen.width() * 0.5);
+            egui::SidePanel::right("moves_panel")
+                .resizable(false)
+                .exact_width(width)
+                .frame(frame)
+                .show(ctx, |ui| {
+                    scrolled = self.panel_contents(ui, actions);
+                });
+        }
         if scrolled {
             self.scroll_to_current = false;
+        }
+    }
+
+    fn panel_contents(&self, ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
+        self.tab_bar(ui, actions);
+        ui.add_space(10.0);
+        match self.tab {
+            PanelTab::Game => self.game_tab(ui, actions),
+            PanelTab::Settings => {
+                self.settings_tab(ui, actions);
+                false
+            }
         }
     }
 
@@ -99,15 +119,33 @@ impl CheckersApp {
         let base = painter.round_to_pixel_center(bar.bottom() - 0.5);
         painter.hline(bar.x_range(), base, Stroke::new(1.0_f32, theme::BORDER));
 
+        // Reserve room on the right for the hide-panel button so long localized tab
+        // names never overlap or trigger it in narrow windows.
+        let tabs_right = (bar.right() - 36.0).max(bar.left());
         let font = TextStyle::Button.resolve(ui.style());
-        let mut left = bar.left();
-        for tab in PanelTab::ALL {
+        let galleys = PanelTab::ALL.map(|tab| {
             let name = tr(lang, tab.text_key());
-            let selected = self.tab == tab;
             let galley = painter.layout_no_wrap(name.to_owned(), font.clone(), Color32::PLACEHOLDER);
-            let rect = Rect::from_min_size(
+            (tab, name, galley)
+        });
+        let text_sum: f32 = galleys.iter().map(|(_, _, g)| g.size().x).sum();
+        let gap = 2.0;
+        let tab_count = PanelTab::ALL.len() as f32;
+        let available_pad = tabs_right - bar.left() - text_sum - gap * (tab_count - 1.0);
+        let padding = (available_pad / (2.0 * tab_count)).clamp(3.0, TAB_PADDING);
+        let tabs_painter =
+            painter.with_clip_rect(Rect::from_min_max(bar.min, pos2(tabs_right, bar.bottom())));
+
+        let mut left = bar.left();
+        for (tab, name, galley) in galleys {
+            if left >= tabs_right {
+                break;
+            }
+            let selected = self.tab == tab;
+            let full_right = left + galley.size().x + 2.0 * padding;
+            let rect = Rect::from_min_max(
                 pos2(left, bar.top()),
-                vec2(galley.size().x + 2.0 * TAB_PADDING, bar.height()),
+                pos2(full_right.min(tabs_right), bar.bottom()),
             );
             let response = ui.interact(rect, ui.id().with(("panel_tab", tab.text_key())), Sense::click());
             response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, name));
@@ -117,18 +155,18 @@ impl CheckersApp {
                 theme::TEXT_WEAK
             };
             let text_top = rect.center().y - galley.size().y / 2.0 - 1.0;
-            painter.galley(pos2(rect.left() + TAB_PADDING, text_top), galley, color);
-            if selected {
+            tabs_painter.galley(pos2(rect.left() + padding, text_top), galley, color);
+            if selected && rect.width() > 4.0 {
                 let underline = Rect::from_min_max(
                     pos2(rect.left() + 2.0, bar.bottom() - 2.5),
                     pos2(rect.right() - 2.0, bar.bottom()),
                 );
-                painter.rect_filled(underline, CornerRadius::same(1), theme::FRAME);
+                tabs_painter.rect_filled(underline, CornerRadius::same(1), theme::FRAME);
             }
             if response.clicked() && !selected {
                 actions.push(Action::ShowTab(tab));
             }
-            left = rect.right() + 2.0;
+            left = full_right + gap;
         }
 
         let hide = tr(lang, Text::HidePanel);
@@ -159,13 +197,21 @@ impl CheckersApp {
             .order(Order::Foreground)
             .anchor(Align2::RIGHT_TOP, [-8.0, 8.0])
             .show(ctx, |ui| {
-                let response = ui.add(egui::Button::new("").min_size(vec2(36.0, 30.0)));
-                let color = ui.style().interact(&response).fg_stroke.color;
-                paint_panel_icon(ui.painter(), response.rect.center(), color, false);
-                let hint = format!("{} (F9)", self.text(Text::ShowPanel));
-                if response.on_hover_text(hint).clicked() {
-                    actions.push(Action::TogglePanel);
-                }
+                ui.horizontal(|ui| {
+                    if self.started && self.session.human_to_move() && self.session.input().in_progress() {
+                        let cancel = egui::Button::new(self.text(Text::Cancel)).min_size(vec2(0.0, 30.0));
+                        if ui.add(cancel).clicked() {
+                            actions.push(Action::CancelInput);
+                        }
+                    }
+                    let response = ui.add(egui::Button::new("").min_size(vec2(36.0, 30.0)));
+                    let color = ui.style().interact(&response).fg_stroke.color;
+                    paint_panel_icon(ui.painter(), response.rect.center(), color, false);
+                    let hint = format!("{} (F9)", self.text(Text::ShowPanel));
+                    if response.on_hover_text(hint).clicked() {
+                        actions.push(Action::TogglePanel);
+                    }
+                });
             });
     }
 
@@ -290,7 +336,7 @@ impl CheckersApp {
             ui.label(RichText::new(outcome_reason(lang, &outcome)).color(theme::TEXT_WEAK));
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if session.is_thinking() {
                 ui.add(egui::Spinner::new().size(14.0).color(theme::TEXT_WEAK));
                 ui.label(tr(lang, Text::Thinking));
@@ -313,6 +359,13 @@ impl CheckersApp {
                 ui.label(tr(lang, Text::ComputerToMove));
             }
         });
+        if self.started
+            && session.human_to_move()
+            && session.input().in_progress()
+            && ui.button(tr(lang, Text::Cancel)).clicked()
+        {
+            actions.push(Action::CancelInput);
+        }
         if session.can_continue() && ui.button(tr(lang, Text::ContinueHere)).clicked() {
             actions.push(Action::Continue);
         }
@@ -1118,5 +1171,80 @@ mod tests {
             command_key(Lang::En),
             if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }
         );
+    }
+
+    #[test]
+    fn portrait_window_places_the_panel_at_the_bottom_with_full_width() {
+        let (mut app, ctx) = new_app(None, quiet());
+        let portrait = vec2(390.0, 844.0);
+        let _ = frame(&mut app, &ctx, portrait, 0.0, Vec::new());
+        let (shown, _) = frame(&mut app, &ctx, portrait, 0.05, Vec::new());
+        let game_tab = find(&shown, tr(app.lang(), Text::GameTab)).expect("game tab");
+        let settings_tab = find(&shown, tr(app.lang(), Text::Settings)).expect("settings tab");
+        assert!(game_tab.visible() && settings_tab.visible());
+        // The bottom panel sits below the upper square board area.
+        assert!(game_tab.rect.top() > 390.0, "{:?}", game_tab.rect);
+        for icon in ["⏮", "◀", "▶", "⏭"] {
+            assert!(find(&shown, icon).is_some_and(Shown::visible), "{icon}");
+        }
+    }
+
+    #[test]
+    fn tabs_never_overlap_the_hide_button_in_any_language_at_minimum_size() {
+        let min_size = vec2(440.0, 380.0);
+        for lang in Lang::ALL {
+            let settings = Settings { lang, ..quiet() };
+            let (mut app, ctx) = new_app(None, settings);
+            let _ = frame(&mut app, &ctx, min_size, 0.0, Vec::new());
+            let (shown, _) = frame(&mut app, &ctx, min_size, 0.05, Vec::new());
+            let second_tab = find(&shown, tr(lang, Text::Settings))
+                .unwrap_or_else(|| panic!("missing Settings tab for {lang:?}"));
+            let drawn_right = second_tab.rect.intersect(second_tab.clip).right();
+            let hide_button_left = min_size.x - 10.0 - 32.0;
+            assert!(
+                drawn_right <= hide_button_left + 0.5,
+                "{lang:?}: tab right {drawn_right} overlaps hide button at {hide_button_left}"
+            );
+            // Clicking the hide button triggers only TogglePanel, never ShowTab.
+            let hide_center = pos2(min_size.x - 10.0 - 16.0, second_tab.rect.center().y);
+            let (_, actions) = frame(&mut app, &ctx, min_size, 0.1, click(hide_center));
+            assert!(
+                matches!(actions.as_slice(), [Action::TogglePanel]),
+                "{lang:?}: clicking hide button produced unexpected actions"
+            );
+        }
+    }
+
+    #[test]
+    fn unfinished_multi_capture_offers_a_cancel_button_with_or_without_the_panel() {
+        let (mut app, ctx) = new_app(None, quiet());
+        let pos = rucheckers::games::Position::from_fen("W:Wc3:Bd4,d6,f6").unwrap();
+        app.session.start_game(pos, Color::White, 1);
+        app.process_events(0.0);
+        let c3 = rucheckers::games::Square::parse("c3").unwrap();
+        let e5 = rucheckers::games::Square::parse("e5").unwrap();
+        app.session.click(c3);
+        app.session.click(e5);
+        assert!(app.session.input().in_progress());
+
+        let cancel_text = tr(app.lang(), Text::Cancel);
+
+        // With the panel open, the Cancel button appears in game_status and cancels the capture.
+        let _ = frame(&mut app, &ctx, WINDOW, 0.1, Vec::new());
+        let (shown, _) = frame(&mut app, &ctx, WINDOW, 0.15, Vec::new());
+        let cancel_btn = find(&shown, cancel_text).expect("Cancel button in panel");
+        assert!(cancel_btn.visible());
+        let (_, actions) = frame(&mut app, &ctx, WINDOW, 0.2, click(cancel_btn.rect.center()));
+        assert!(matches!(actions.as_slice(), [Action::CancelInput]));
+
+        // With the panel hidden, a floating Cancel button appears beside the panel toggle.
+        app.settings.panel = false;
+        let _ = frame(&mut app, &ctx, WINDOW, 0.3, Vec::new());
+        let (shown, _) = frame(&mut app, &ctx, WINDOW, 0.35, Vec::new());
+        let floating_cancel = find(&shown, cancel_text).expect("floating Cancel button");
+        assert!(floating_cancel.visible());
+        let (_, actions) = frame(&mut app, &ctx, WINDOW, 0.4, click(floating_cancel.rect.center()));
+        apply(&mut app, &ctx, actions);
+        assert!(!app.session.input().in_progress());
     }
 }

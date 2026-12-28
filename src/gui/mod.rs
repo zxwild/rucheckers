@@ -127,14 +127,17 @@ pub(crate) mod web {
     const CANVAS_ID: &str = "rucheckers_canvas";
     /// Loading indicator element ID in `index.html`.
     const LOADING_ID: &str = "loading";
-    /// Viewport width below which the side panel starts collapsed on the first visit.
-    const NARROW_VIEWPORT_WIDTH: f64 = 700.0;
+    /// Minimum spare span (alongside or below the square board) needed to show the panel
+    /// by default on the first visit.
+    const MIN_PANEL_SPAN: f64 = 220.0;
+    /// Minimum shorter viewport side needed to show the panel by default on the first visit.
+    const MIN_VIEWPORT_SHORT_SIDE: f64 = 340.0;
 
     /// Starts the application inside the browser canvas.
     pub fn run() {
         let locale = browser_locale();
         let mut base = Settings::for_locale(locale.as_deref());
-        if viewport_is_narrow() {
+        if viewport_lacks_panel_room() {
             base.panel = false;
         }
         let settings = load_settings(base);
@@ -146,6 +149,7 @@ pub(crate) mod web {
                 show_startup_error(tr(lang, Text::StartFailed), "Canvas element not found");
                 return;
             };
+            let focus_target = canvas.clone();
             let web_options = eframe::WebOptions::default();
             let result = eframe::WebRunner::new()
                 .start(
@@ -155,7 +159,12 @@ pub(crate) mod web {
                 )
                 .await;
             match result {
-                Ok(()) => remove_loading_overlay(),
+                Ok(()) => {
+                    remove_loading_overlay();
+                    // Give the canvas keyboard focus so Enter/Esc work immediately in the
+                    // startup dialog without requiring an initial pointer click.
+                    let _ = focus_target.focus();
+                }
                 Err(error) => {
                     let details = format!("{error:?}");
                     web_sys::console::error_1(&format!("rucheckers: {details}").into());
@@ -179,11 +188,19 @@ pub(crate) mod web {
         navigator.language()
     }
 
-    fn viewport_is_narrow() -> bool {
-        web_sys::window()
-            .and_then(|w| w.inner_width().ok())
-            .and_then(|v| v.as_f64())
-            .is_some_and(|w| w < NARROW_VIEWPORT_WIDTH)
+    fn viewport_lacks_panel_room() -> bool {
+        let Some(window) = web_sys::window() else {
+            return false;
+        };
+        let Some(w) = window.inner_width().ok().and_then(|v| v.as_f64()) else {
+            return false;
+        };
+        let Some(h) = window.inner_height().ok().and_then(|v| v.as_f64()) else {
+            return false;
+        };
+        let short = w.min(h);
+        let spare = w.max(h) - short;
+        short < MIN_VIEWPORT_SHORT_SIDE || spare < MIN_PANEL_SPAN
     }
 
     fn local_storage() -> Option<web_sys::Storage> {

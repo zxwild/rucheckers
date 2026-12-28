@@ -2,7 +2,9 @@
 //! here they are only sent to the sound device.
 //!
 //! On desktop targets the device is opened in a separate thread at the first sound.
-//! In the browser (`wasm32`) sounds are played directly through the Web Audio API.
+//! In the browser (`wasm32`) sounds are played through the Web Audio API, unlocked on
+//! the first DOM user gesture so delayed landing sounds and the computer's opening move
+//! are audible in Safari, iOS Safari, Chrome and Firefox.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
@@ -56,6 +58,10 @@ mod imp {
             }
         }
 
+        /// Informs the player whether sound is enabled (used on `wasm32` for gesture unlock).
+        #[allow(clippy::unused_self)]
+        pub const fn set_enabled(&self, _enabled: bool) {}
+
         /// Queues a sound for playback.
         pub fn play(&self, sound: Sound) {
             if let Some(sender) = &self.sender {
@@ -70,46 +76,138 @@ mod imp {
     use rucheckers::sound::{synthesize, Sound, SAMPLE_RATE};
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use web_sys::{AudioBuffer, AudioContext, AudioContextState};
+    use std::rc::Rc;
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast;
+    use web_sys::{AudioBuffer, AudioContext, AudioContextState, Event};
+
+    const GESTURE_EVENTS: [&str; 3] = ["pointerdown", "touchend", "keydown"];
 
     struct WebAudioState {
         context: Option<AudioContext>,
         buffers: HashMap<Sound, AudioBuffer>,
+        enabled: bool,
+        primed: bool,
         failed: bool,
     }
 
+    impl WebAudioState {
+        fn ensure_context(&mut self) -> Option<AudioContext> {
+            if self.failed {
+                return None;
+            }
+            if self.context.is_none() {
+                if let Ok(ctx) = AudioContext::new() {
+                    self.context = Some(ctx);
+                } else {
+                    self.failed = true;
+                    return None;
+                }
+            }
+            self.context.clone()
+        }
+
+        /// Creates/resumes the `AudioContext` inside a user gesture and plays a 1-sample
+        /// silent buffer once so iOS/macOS Safari unlocks audio output before delayed move
+        /// sounds fire. Returns `true` once the context has reached `Running`.
+        fn unlock(&mut self) -> bool {
+            if !self.enabled || self.failed {
+                return false;
+            }
+            let Some(ctx) = self.ensure_context() else {
+                return false;
+            };
+            if ctx.state() == AudioContextState::Suspended {
+                let _ = ctx.resume();
+            }
+            if !self.primed {
+                if let Ok(silent) = ctx.create_buffer(1, 1, SAMPLE_RATE as f32) {
+                    if let Ok(source) = ctx.create_buffer_source() {
+                        source.set_buffer(Some(&silent));
+                        if source.connect_with_audio_node(&ctx.destination()).is_ok()
+                            && source.start().is_ok()
+                        {
+                            self.primed = true;
+                        }
+                    }
+                }
+            }
+            ctx.state() == AudioContextState::Running
+        }
+    }
+
+    type EventCallback = Closure<dyn FnMut(Event)>;
+
     /// Sound player backed by the browser Web Audio API.
     pub struct Audio {
-        state: RefCell<WebAudioState>,
+        state: Rc<RefCell<WebAudioState>>,
+        gesture_listener: Rc<RefCell<Option<EventCallback>>>,
     }
 
     impl Audio {
-        /// Creates a player. The `AudioContext` is opened lazily on the first sound.
+        /// Creates a player and attaches a lightweight DOM user-gesture unlocker.
         pub fn new() -> Self {
+            let state = Rc::new(RefCell::new(WebAudioState {
+                context: None,
+                buffers: HashMap::new(),
+                enabled: true,
+                primed: false,
+                failed: false,
+            }));
+            let gesture_listener: Rc<RefCell<Option<EventCallback>>> = Rc::new(RefCell::new(None));
+
+            if let Some(window) = web_sys::window() {
+                let state_for_gesture = Rc::clone(&state);
+                let holder = Rc::clone(&gesture_listener);
+                let closure = Closure::wrap(Box::new(move |_event: Event| {
+                    let running = state_for_gesture.try_borrow_mut().is_ok_and(|mut s| s.unlock());
+                    if running {
+                        if let Some(cb) = holder.borrow_mut().take() {
+                            if let Some(win) = web_sys::window() {
+                                for name in GESTURE_EVENTS {
+                                    let _ = win.remove_event_listener_with_callback_and_bool(
+                                        name,
+                                        cb.as_ref().unchecked_ref(),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }) as Box<dyn FnMut(Event)>);
+
+                for name in GESTURE_EVENTS {
+                    let _ = window.add_event_listener_with_callback_and_bool(
+                        name,
+                        closure.as_ref().unchecked_ref(),
+                        true,
+                    );
+                }
+                *gesture_listener.borrow_mut() = Some(closure);
+            }
+
             Self {
-                state: RefCell::new(WebAudioState {
-                    context: None,
-                    buffers: HashMap::new(),
-                    failed: false,
-                }),
+                state,
+                gesture_listener,
+            }
+        }
+
+        /// Updates whether sound is enabled so muted sessions never open an `AudioContext`.
+        pub fn set_enabled(&self, enabled: bool) {
+            if let Ok(mut state) = self.state.try_borrow_mut() {
+                state.enabled = enabled;
+                if enabled {
+                    let _ = state.unlock();
+                }
             }
         }
 
         /// Plays a synthesized sound immediately.
         pub fn play(&self, sound: Sound) {
-            let mut state = self.state.borrow_mut();
-            if state.failed {
+            let Ok(mut state) = self.state.try_borrow_mut() else {
                 return;
-            }
-            if state.context.is_none() {
-                if let Ok(ctx) = AudioContext::new() {
-                    state.context = Some(ctx);
-                } else {
-                    state.failed = true;
-                    return;
-                }
-            }
-            let Some(ctx) = state.context.clone() else {
+            };
+            let Some(ctx) = state.ensure_context() else {
                 return;
             };
             if ctx.state() == AudioContextState::Suspended {
@@ -134,6 +232,22 @@ mod imp {
             source.set_buffer(Some(&buffer));
             if source.connect_with_audio_node(&ctx.destination()).is_ok() {
                 let _ = source.start();
+            }
+        }
+    }
+
+    impl Drop for Audio {
+        fn drop(&mut self) {
+            if let Some(cb) = self.gesture_listener.borrow_mut().take() {
+                if let Some(window) = web_sys::window() {
+                    for name in GESTURE_EVENTS {
+                        let _ = window.remove_event_listener_with_callback_and_bool(
+                            name,
+                            cb.as_ref().unchecked_ref(),
+                            true,
+                        );
+                    }
+                }
             }
         }
     }
